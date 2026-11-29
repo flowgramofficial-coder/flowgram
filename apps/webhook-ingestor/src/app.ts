@@ -109,6 +109,21 @@ export function buildApp(deps: IngestorDeps): { app: FastifyInstance; registry: 
         });
       }
       for (const m of entry.messaging ?? []) {
+        // Postback button tap (e.g. Pro follow-gate "Get your link" / "Done")
+        const pb = m.postback as { mid?: string; payload?: string; title?: string } | undefined;
+        if (pb && typeof pb.payload === "string" && pb.payload.length > 0) {
+          const mid = typeof pb.mid === "string" && pb.mid ? pb.mid : `pb_${m.sender.id}_${m.timestamp ?? now}`;
+          dms.push({
+            name: "dm",
+            data: {
+              igUserId: entry.id, senderId: m.sender.id, recipientId: m.recipient.id, messageId: mid,
+              text: typeof pb.title === "string" ? pb.title.slice(0, 4000) : null, isEcho: false,
+              quickReplyPayload: pb.payload.slice(0, 200), timestamp: m.timestamp ?? now,
+            },
+            opts: { jobId: jobKey("dm", mid) },
+          });
+          continue;
+        }
         // read receipts, reactions, deletions: nothing to do
         if (!m.message || m.message.is_deleted) continue;
         const isEcho = m.message.is_echo === true;
