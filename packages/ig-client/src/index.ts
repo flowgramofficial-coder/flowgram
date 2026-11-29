@@ -1,5 +1,5 @@
 /**
- * Instagram API with Instagram Login (Business Login) client.
+ * Instagram API with Unified Login / Business Login client.
  * Hosts/paths verified against Meta's docs: POST /{ig_id}/messages (text, quick_replies,
  * private reply via recipient.comment_id) and POST /{comment_id}/replies.
  */
@@ -55,7 +55,7 @@ export class IgClient {
   private readonly f: typeof fetch;
 
   constructor(opts: IgClientOptions = {}) {
-    this.base = `https://${opts.host ?? "graph.instagram.com"}/${opts.version ?? "v26.0"}`;
+    this.base = `https://${opts.host ?? "graph.facebook.com"}/${opts.version ?? "v27.0"}`;
     this.timeoutMs = opts.timeoutMs ?? 8_000;
     this.f = opts.fetchImpl ?? fetch;
   }
