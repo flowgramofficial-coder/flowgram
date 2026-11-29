@@ -76,12 +76,17 @@ const ctx: Ctx = {
 
 const workers: Worker[] = [];
 function run<T>(name: keyof typeof CONCURRENCY, schema: { parse(x: unknown): T }, fn: (c: Ctx, d: T) => Promise<unknown>) {
-  const w = new Worker(name, async (job) => fn(ctx, schema.parse(job.data)), {
+  const w = new Worker(name, async (job) => {
+    const out = await fn(ctx, schema.parse(job.data));
+    log.info({ queue: name, jobId: job.id, out }, "job done");
+    return out;
+  }, {
     connection: createConnection(url, "worker"),
     concurrency: CONCURRENCY[name],
     settings: { backoffStrategy },
   });
   attachDlq(w, queues.dlq, name);
+  w.on("failed", (job, err) => log.error({ queue: name, jobId: job?.id, err: err.message }, "job failed"));
   w.on("error", (err) => log.error({ queue: name, err: err.message }, "worker error"));
   workers.push(w);
 }
