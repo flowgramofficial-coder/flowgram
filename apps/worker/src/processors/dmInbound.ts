@@ -54,22 +54,6 @@ export async function processDmInbound(ctx: Ctx, d: DmInboundJob): Promise<DmOut
     metaMessageId: d.messageId, body: d.text ?? "",
   }).onConflictDoNothing());
 
-  // Quick-reply tap: route straight to the configured icebreaker, never through the LLM.
-  if (d.quickReplyPayload?.startsWith("IB:")) {
-    const id = d.quickReplyPayload.slice(3);
-    const cfg = await withTenant(ctx.db, ws, async (tx) =>
-      (await tx.select().from(welcomeBotConfigs).where(eq(welcomeBotConfigs.igAccountId, igAccountId)).limit(1))[0]);
-    const ib = cfg?.icebreakers.find((i) => i.id === id);
-    if (!ib || !cfg?.isActive) { await markEventSeen(ctx, eventKey); return "icebreaker_unknown"; }
-    await sendDm(ctx, {
-      workspaceId: ws, igAccountId, igUserId: d.igUserId, recipientId: senderId, text: ib.reply,
-      source: "welcome_bot", marker: `dm:${d.messageId}:icebreaker`,
-    });
-    await bump(ctx, { workspaceId: ws, igAccountId, scope: "account", scopeId: igAccountId, metric: "icebreaker_taps" });
-    await markEventSeen(ctx, eventKey);
-    return "icebreaker";
-  }
-
   // Pro Follow-to-Unlock postback tap ("Get your link" / "Done")
   if (d.quickReplyPayload?.startsWith("FG_LINK:")) {
     const ruleId = d.quickReplyPayload.slice("FG_LINK:".length);
@@ -116,8 +100,64 @@ export async function processDmInbound(ctx: Ctx, d: DmInboundJob): Promise<DmOut
     return "follow_gate_prompt";
   }
 
-  // Atomic first-contact detection: only the transaction that wins the insert (or flips
-  // welcome_sent_at from NULL) triggers the welcome. Three messages in one second -> one welcome.
+  // Pro rule: if AI Persona is ON, AI Persona handles DMs exclusively (skip Welcome Message).
+  const ent = await getEntitlement(ctx, ws);
+  const persona = isProActive(ent)
+    ? await withTenant(ctx.db, ws, async (tx) =>
+        (await tx.select({ on: aiPersonaConfigs.isActive }).from(aiPersonaConfigs).where(eq(aiPersonaConfigs.igAccountId, igAccountId)).limit(1))[0])
+    : undefined;
+
+  if (isProActive(ent) && persona?.on) {
+    await withTenant(ctx.db, ws, (tx) => tx.insert(igContacts).values({
+      workspaceId: ws, igAccountId, senderIgId: senderId, welcomeSentAt: ctx.now(),
+    }).onConflictDoNothing());
+    if (d.text) {
+      await ctx.queues.aiPersona.add("reply", { workspaceId: ws, igAccountId, senderId, messageId: d.messageId, text: d.text },
+        { jobId: `ai_${d.messageId}` });
+      await markEventSeen(ctx, eventKey);
+      return "ai_scheduled";
+    }
+    await markEventSeen(ctx, eventKey);
+    return "stored_only";
+  }
+
+  // Welcome Bot quick-reply tap (works via webhook payload OR fallback poller title text)
+  const welcomeCfg = await withTenant(ctx.db, ws, async (tx) =>
+    (await tx.select().from(welcomeBotConfigs).where(eq(welcomeBotConfigs.igAccountId, igAccountId)).limit(1))[0]);
+
+  if (welcomeCfg?.isActive && welcomeCfg.icebreakers.length > 0) {
+    const payloadId = d.quickReplyPayload?.startsWith("IB:") ? d.quickReplyPayload.slice(3) : null;
+    const normalizedText = d.text?.trim().toLowerCase() ?? "";
+    const ib = payloadId
+      ? welcomeCfg.icebreakers.find((i) => i.id === payloadId)
+      : (normalizedText ? welcomeCfg.icebreakers.find((i) => i.title.trim().toLowerCase() === normalizedText) : undefined);
+
+    if (ib) {
+      const usedKey = `fg:ib:used:${igAccountId}:${senderId}`;
+      await ctx.redis.sadd(usedKey, ib.id);
+      await ctx.redis.expire(usedKey, 30 * 24 * 3600);
+      const usedSet = new Set(await ctx.redis.smembers(usedKey));
+      const remaining = welcomeCfg.icebreakers
+        .filter((i) => !usedSet.has(i.id))
+        .map((i) => ({ title: i.title, payload: `IB:${i.id}` }));
+
+      await sendDm(ctx, {
+        workspaceId: ws, igAccountId, igUserId: d.igUserId, recipientId: senderId,
+        text: ib.reply,
+        quickReplies: remaining.length ? remaining : undefined,
+        source: "welcome_bot", marker: `dm:${d.messageId}:icebreaker`,
+      });
+      await bump(ctx, { workspaceId: ws, igAccountId, scope: "account", scopeId: igAccountId, metric: "icebreaker_taps" });
+      await markEventSeen(ctx, eventKey);
+      return "icebreaker";
+    }
+    if (payloadId) {
+      await markEventSeen(ctx, eventKey);
+      return "icebreaker_unknown";
+    }
+  }
+
+  // Atomic first-contact detection: only the first DM triggers the Welcome Message.
   const welcome = await withTenant(ctx.db, ws, async (tx) => {
     const inserted = await tx.insert(igContacts).values({ workspaceId: ws, igAccountId, senderIgId: senderId })
       .onConflictDoNothing().returning({ id: igContacts.id });
@@ -132,30 +172,14 @@ export async function processDmInbound(ctx: Ctx, d: DmInboundJob): Promise<DmOut
     return claimed.length > 0;
   });
 
-  if (welcome) {
-    const cfg = await withTenant(ctx.db, ws, async (tx) =>
-      (await tx.select().from(welcomeBotConfigs).where(eq(welcomeBotConfigs.igAccountId, igAccountId)).limit(1))[0]);
-    if (cfg?.isActive) {
-      await ctx.queues.dmWelcome.add("welcome", { workspaceId: ws, igAccountId, senderId },
-        { jobId: `welcome_${igAccountId}_${senderId}`, delay: cfg.delaySeconds * 1000 });
-      await markEventSeen(ctx, eventKey);
-      return "welcome_scheduled";
-    }
-    // welcome bot off: the claim stays so a later activation does not greet old threads
+  if (welcome && welcomeCfg?.isActive) {
+    await ctx.redis.del(`fg:ib:used:${igAccountId}:${senderId}`);
+    await ctx.queues.dmWelcome.add("welcome", { workspaceId: ws, igAccountId, senderId },
+      { jobId: `welcome_${igAccountId}_${senderId}`, delay: welcomeCfg.delaySeconds * 1000 });
+    await markEventSeen(ctx, eventKey);
+    return "welcome_scheduled";
   }
 
-  // Pro AI: strict server-side entitlement before anything is queued.
-  const ent = await getEntitlement(ctx, ws);
-  if (isProActive(ent) && d.text) {
-    const persona = await withTenant(ctx.db, ws, async (tx) =>
-      (await tx.select({ on: aiPersonaConfigs.isActive }).from(aiPersonaConfigs).where(eq(aiPersonaConfigs.igAccountId, igAccountId)).limit(1))[0]);
-    if (persona?.on) {
-      await ctx.queues.aiPersona.add("reply", { workspaceId: ws, igAccountId, senderId, messageId: d.messageId, text: d.text },
-        { jobId: `ai_${d.messageId}` });
-      await markEventSeen(ctx, eventKey);
-      return "ai_scheduled";
-    }
-  }
   await markEventSeen(ctx, eventKey);
   return "stored_only";
 }
