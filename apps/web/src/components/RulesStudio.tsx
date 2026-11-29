@@ -146,7 +146,19 @@ export function RulesStudio({ accounts, initial, plan }: { accounts: Array<{ id:
           <fieldset className="grid gap-4 sm:grid-cols-2">
             <legend className="label mb-1">When someone comments on</legend>
             <select aria-label="Posts" value={draft.mediaScope} onChange={(e) => set("mediaScope", e.target.value as Draft["mediaScope"])} className="field"><option value="any">Any post or Reel</option><option value="specific">One specific post or Reel</option></select>
-            {draft.mediaScope === "specific" && <input aria-label="Media ID" value={draft.targetMediaId ?? ""} onChange={(e) => set("targetMediaId", e.target.value || null)} className="field mono" placeholder="Media ID" required />}
+            {draft.mediaScope === "specific" && (
+              <div>
+                <input
+                  aria-label="Instagram Post or Reel Link"
+                  value={draft.targetMediaId ?? ""}
+                  onChange={(e) => set("targetMediaId", e.target.value || null)}
+                  className="field mono"
+                  placeholder="https://www.instagram.com/reel/..."
+                  required
+                />
+                <p className="hint mt-1">Paste the Instagram Post or Reel link (or Media ID).</p>
+              </div>
+            )}
           </fieldset>
 
           <fieldset>
