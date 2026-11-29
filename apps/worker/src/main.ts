@@ -100,6 +100,7 @@ workers.push(maint);
 
 // Repeatables are idempotent by scheduler id, so every pod can call this safely.
 await queues.maintenance.upsertJobScheduler("flush-counters", { every: 10_000 }, { name: "flush-counters" });
+await queues.maintenance.upsertJobScheduler("poll-dms", { every: 15_000 }, { name: "poll-dms" });
 await queues.maintenance.upsertJobScheduler("refresh-tokens", { pattern: "0 3 * * *" }, { name: "refresh-tokens" });
 await queues.maintenance.upsertJobScheduler("purge-dedup", { pattern: "30 3 * * *" }, { name: "purge-dedup" });
 
