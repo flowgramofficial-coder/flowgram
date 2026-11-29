@@ -91,14 +91,27 @@ export async function GET(req: NextRequest) {
       username = me.username;
     }
 
-    const id = crypto.randomUUID();
-    const enc = await encryptSecret(keys, accessToken, id);
+    const tokenExpiresAt = new Date(Date.now() + expiresInSec * 1000);
+    let id = "";
     await withTenant(db, s.workspaceId, async (tx) => {
-      await tx.insert(igAccounts).values({
-        id, workspaceId: s.workspaceId, igUserId, username,
-        encryptedAccessToken: enc.ciphertext, encryptedDek: enc.encryptedDek,
-        tokenExpiresAt: new Date(Date.now() + expiresInSec * 1000), status: "active",
-      });
+      const [existing] = await tx.select({ id: igAccounts.id }).from(igAccounts).where(eq(igAccounts.igUserId, igUserId)).limit(1);
+      id = existing?.id ?? crypto.randomUUID();
+      const enc = await encryptSecret(keys, accessToken, id);
+      if (existing) {
+        await tx.update(igAccounts).set({
+          username,
+          encryptedAccessToken: enc.ciphertext,
+          encryptedDek: enc.encryptedDek,
+          tokenExpiresAt,
+          status: "active",
+        }).where(eq(igAccounts.id, id));
+      } else {
+        await tx.insert(igAccounts).values({
+          id, workspaceId: s.workspaceId, igUserId, username,
+          encryptedAccessToken: enc.ciphertext, encryptedDek: enc.encryptedDek,
+          tokenExpiresAt, status: "active",
+        });
+      }
       await tx.insert(auditLogs).values({ workspaceId: s.workspaceId, actor: s.userId, action: "ig.connected", metadata: { username } });
     });
 
