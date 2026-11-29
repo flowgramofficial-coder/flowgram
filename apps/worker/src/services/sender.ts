@@ -1,7 +1,7 @@
 import { eq } from "drizzle-orm";
 import { UnrecoverableError } from "bullmq";
 import { auditLogs, dmMessages, igAccounts, withTenant } from "@flowgram/db";
-import { IgApiError, type QuickReply } from "@flowgram/ig-client";
+import { IgApiError, type QuickReply, type TemplateButton } from "@flowgram/ig-client";
 import { RateLimitedError, emitAlert } from "@flowgram/queue";
 import { decryptSecret } from "@flowgram/security";
 import { IG_CALL, type Ctx } from "../context.js";
@@ -17,6 +17,10 @@ export interface SendArgs {
   recipientId: string;
   text: string;
   quickReplies?: QuickReply[];
+  /** Optional Instagram Button Template buttons (up to 3). */
+  buttons?: TemplateButton[];
+  /** Optional plain-text fallback if Meta rejects a button template on a private reply. */
+  fallbackText?: string;
   /** Set for the one-per-comment private reply; otherwise a normal DM to recipientId. */
   commentId?: string;
   source: DmSource;
@@ -67,8 +71,8 @@ export async function sendDm(ctx: Ctx, a: SendArgs): Promise<SendResult> {
   let messageId: string;
   try {
     const r = await IG_CALL(ctx, () => a.commentId
-      ? ctx.ig.sendPrivateReply(token, a.igUserId, a.commentId, a.text)
-      : ctx.ig.sendText(token, a.igUserId, a.recipientId, a.text, a.quickReplies));
+      ? ctx.ig.sendPrivateReply(token, a.igUserId, a.commentId, a.text, a.buttons, a.fallbackText)
+      : ctx.ig.sendText(token, a.igUserId, a.recipientId, a.text, a.quickReplies, a.buttons));
     messageId = (r as { messageId: string }).messageId;
   } catch (err) {
     if (err instanceof IgApiError) {
