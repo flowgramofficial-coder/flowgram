@@ -50,12 +50,17 @@ export async function pollDms(ctx: Ctx): Promise<{ polled: number; enqueued: num
 
       const res = await fetch(url, {
         headers: { authorization: `Bearer ${acct.token}` },
-        signal: AbortSignal.timeout(8_000),
+        signal: AbortSignal.timeout(15_000),
       });
-      if (!res.ok) continue;
+      if (!res.ok) {
+        const errText = await res.text().catch(() => "");
+        ctx.log.warn({ igAccountId, status: res.status, err: errText.slice(0, 300) }, "dm poll http error");
+        continue;
+      }
 
       const body = (await res.json().catch(() => ({}))) as GraphConversationsResponse;
-      for (const conv of body.data ?? []) {
+      const convs = body.data ?? [];
+      for (const conv of convs) {
         const msgs = [...(conv.messages?.data ?? [])].reverse(); // oldest first
         for (const m of msgs) {
           if (!m.id || !m.from?.id || !m.created_time) continue;
@@ -85,6 +90,7 @@ export async function pollDms(ctx: Ctx): Promise<{ polled: number; enqueued: num
         }
       }
 
+      ctx.log.info({ igAccountId, convs: convs.length, enqueued }, "dm poll ok");
       await ctx.redis.set(wmKey, String(now), "EX", 24 * 3600);
     } catch (err) {
       ctx.log.warn({ igAccountId, err: err instanceof Error ? err.message : String(err) }, "dm poll failed");
