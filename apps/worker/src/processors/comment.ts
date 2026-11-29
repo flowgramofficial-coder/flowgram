@@ -1,18 +1,18 @@
-import { sql } from "drizzle-orm";
-import { igContacts, withTenant, resolveIgAccount } from "@flowgram/db";
-import { IgApiError } from "@flowgram/ig-client";
+import { eq, sql } from "drizzle-orm";
+import { igAccounts, igContacts, resolveIgAccount, withTenant } from "@flowgram/db";
+import { IgApiError, type TemplateButton } from "@flowgram/ig-client";
 import { decryptSecret } from "@flowgram/security";
-import { eq } from "drizzle-orm";
-import { igAccounts } from "@flowgram/db";
 import { interpolate, type CommentJob } from "@flowgram/shared";
 import { IG_CALL, type Ctx } from "../context.js";
 import { bump } from "../services/counters.js";
-import { getEntitlement } from "../services/entitlement.js";
+import { getEntitlement, isProActive } from "../services/entitlement.js";
 import { eventSeen, markEventSeen } from "../services/events.js";
 import { pickRule } from "../services/matcher.js";
 import { consumeQuota, refundQuota } from "../services/quota.js";
 import { loadActiveRules } from "../services/rules.js";
 import { sendDm } from "../services/sender.js";
+
+const FLOWGRAM_URL = (process.env.APP_ORIGIN ?? "https://flowgram-dgmy.onrender.com").replace(/\/$/, "");
 
 export type CommentOutcome =
   | "unknown_account" | "own_comment" | "duplicate" | "no_workspace" | "no_match" | "quota_blocked" | "sent" | "send_skipped";
@@ -63,10 +63,13 @@ export async function processComment(ctx: Ctx, d: CommentJob): Promise<CommentOu
   }
 
   try {
-    const vars = { username: d.fromUsername ?? "", post_title: rule.dmTemplate.includes("{post_title}") || rule.publicReplyTemplates.some((t) => t.includes("{post_title}"))
-      ? await postTitle(ctx, acct.workspaceId, acct.igAccountId, d.mediaId) : "" };
+    const vars = {
+      username: d.fromUsername ?? "",
+      post_title: rule.dmTemplate.includes("{post_title}") || rule.publicReplyTemplates.some((t) => t.includes("{post_title}"))
+        ? await postTitle(ctx, acct.workspaceId, acct.igAccountId, d.mediaId) : "",
+    };
 
-    // Public reply first (best effort, once per comment). Its failure must not block the DM.
+    // Public reply first (best effort, once per comment). Always tags the commenter with @.
     if (rule.publicReplyEnabled && rule.publicReplyTemplates.length > 0) {
       const pubMarker = `comment:${d.commentId}:public`;
       if ((await ctx.redis.set(`fg:done:${pubMarker}`, "1", "EX", 7 * 24 * 3600, "NX")) === "OK") {
@@ -78,7 +81,10 @@ export async function processComment(ctx: Ctx, d: CommentJob): Promise<CommentOu
           });
           const slot = await ctx.bucket.acquire(acct.igAccountId);
           if (token && slot.allowed) {
-            await IG_CALL(ctx, () => ctx.ig.replyToComment(token, d.commentId, interpolate(tpl, vars)));
+            const handle = d.fromUsername ? `@${d.fromUsername.replace(/^@+/, "")}` : "";
+            let replyText = interpolate(tpl, { ...vars, username: handle }).replace(/@@+/g, "@");
+            if (handle && !replyText.includes(handle)) replyText = `${handle} ${replyText}`;
+            await IG_CALL(ctx, () => ctx.ig.replyToComment(token, d.commentId, replyText));
             await bump(ctx, { workspaceId: acct.workspaceId, igAccountId: acct.igAccountId, scope: "rule", scopeId: rule.id, metric: "public_replies" });
           } else {
             await ctx.redis.del(`fg:done:${pubMarker}`);
@@ -89,12 +95,31 @@ export async function processComment(ctx: Ctx, d: CommentJob): Promise<CommentOu
       }
     }
 
-    let text = interpolate(rule.dmTemplate, vars);
-    if (rule.ctaLabel && rule.ctaUrl) text += `\n\n${rule.ctaLabel}: ${rule.ctaUrl}`;
+    const baseText = interpolate(rule.dmTemplate, vars);
+    const isPro = isProActive(ent);
+    const buttons: TemplateButton[] = [];
+    let fallbackText = baseText;
+
+    if (isPro) {
+      // Pro plan: Follow-to-Unlock gate ("Get your link" postback checks if they follow first)
+      if (rule.ctaUrl) {
+        buttons.push({ type: "postback", title: "Get your link", payload: `FG_LINK:${rule.id}` });
+        fallbackText += `\n\n${rule.ctaLabel ?? "Open link"}: ${rule.ctaUrl}`;
+      }
+    } else {
+      // Free plan: direct CTA button + FlowGram website button
+      if (rule.ctaUrl) {
+        buttons.push({ type: "web_url", title: (rule.ctaLabel ?? "Open link").slice(0, 20), url: rule.ctaUrl });
+        fallbackText += `\n\n${rule.ctaLabel ?? "Open link"}: ${rule.ctaUrl}`;
+      }
+      buttons.push({ type: "web_url", title: "Try FlowGram Free", url: FLOWGRAM_URL });
+      fallbackText += `\n\nPowered by FlowGram: ${FLOWGRAM_URL}`;
+    }
 
     const res = await sendDm(ctx, {
       workspaceId: acct.workspaceId, igAccountId: acct.igAccountId, igUserId: d.igUserId, recipientId: d.fromId,
-      commentId: d.commentId, text, source: "comment_rule", marker: `comment:${d.commentId}:dm`, statRule: rule.id,
+      commentId: d.commentId, text: baseText, buttons: buttons.length ? buttons : undefined, fallbackText,
+      source: "comment_rule", marker: `comment:${d.commentId}:dm`, statRule: rule.id,
     });
 
     if (!res.sent) { // a concurrent attempt already sent it; keep its quota unit
