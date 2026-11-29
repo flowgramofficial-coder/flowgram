@@ -1,3 +1,4 @@
+import http from "node:http";
 import Anthropic from "@anthropic-ai/sdk";
 import { Worker } from "bullmq";
 import { pino } from "pino";
@@ -104,10 +105,16 @@ await queues.maintenance.upsertJobScheduler("purge-dedup", { pattern: "30 3 * * 
 
 log.info({ queues: Object.keys(CONCURRENCY) }, "worker started");
 
+const healthServer = http.createServer((_req, res) => {
+  res.writeHead(200, { "content-type": "text/plain" });
+  res.end("ok");
+}).listen(Number(process.env.PORT ?? 4001), "0.0.0.0");
+
 let closing = false;
 async function shutdown() {
   if (closing) return;
   closing = true;
+  healthServer.close();
   await Promise.allSettled(workers.map((w) => w.close()));
   await runMaintenance(ctx, "flush-counters").catch(() => undefined); // do not lose the last <10s of counters
   await producer.quit();
