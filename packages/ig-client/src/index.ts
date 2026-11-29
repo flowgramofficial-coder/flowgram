@@ -1,10 +1,11 @@
 /**
  * Instagram API with Unified Login / Business Login client.
  * Hosts/paths verified against Meta's docs: POST /{ig_id}/messages (text, quick_replies,
- * private reply via recipient.comment_id) and POST /{comment_id}/replies.
+ * button templates, private reply via recipient.comment_id) and POST /{comment_id}/replies.
  */
 
 export const IG_DM_MAX_BYTES = 1000; // Meta limit is 1000 bytes of UTF-8, not characters.
+const IG_TEMPLATE_TEXT_MAX_BYTES = 640; // Meta button template text limit.
 
 export class IgApiError extends Error {
   constructor(
@@ -28,6 +29,10 @@ export class IgApiError extends Error {
 
 export interface QuickReply { title: string; payload: string }
 
+export type TemplateButton =
+  | { type: "web_url"; url: string; title: string }
+  | { type: "postback"; title: string; payload: string };
+
 export interface IgClientOptions {
   version?: string;
   host?: string;
@@ -47,6 +52,23 @@ export function truncateUtf8(text: string, maxBytes: number): string {
     bytes += b;
   }
   return out;
+}
+
+function buildButtonTemplate(text: string, buttons: TemplateButton[]): Record<string, unknown> {
+  return {
+    attachment: {
+      type: "template",
+      payload: {
+        template_type: "button",
+        text: truncateUtf8(text, IG_TEMPLATE_TEXT_MAX_BYTES),
+        buttons: buttons.slice(0, 3).map((b) =>
+          b.type === "web_url"
+            ? { type: "web_url", url: b.url, title: b.title.slice(0, 20) }
+            : { type: "postback", title: b.title.slice(0, 20), payload: b.payload.slice(0, 200) },
+        ),
+      },
+    },
+  };
 }
 
 export class IgClient {
@@ -83,9 +105,18 @@ export class IgClient {
   }
 
   /** DM to a user who has messaged us (inside the messaging window). */
-  async sendText(token: string, igUserId: string, recipientId: string, text: string, quickReplies?: QuickReply[]): Promise<{ messageId: string }> {
-    const message: Record<string, unknown> = { text: truncateUtf8(text, IG_DM_MAX_BYTES) };
-    if (quickReplies?.length) {
+  async sendText(
+    token: string,
+    igUserId: string,
+    recipientId: string,
+    text: string,
+    quickReplies?: QuickReply[],
+    buttons?: TemplateButton[],
+  ): Promise<{ messageId: string }> {
+    const message: Record<string, unknown> = buttons?.length
+      ? buildButtonTemplate(text, buttons)
+      : { text: truncateUtf8(text, IG_DM_MAX_BYTES) };
+    if (!buttons?.length && quickReplies?.length) {
       message.quick_replies = quickReplies.slice(0, 13).map((q) => ({ content_type: "text", title: q.title.slice(0, 20), payload: q.payload }));
     }
     const r = await this.call<{ message_id: string }>("POST", `/${igUserId}/messages`, token, { recipient: { id: recipientId }, message });
@@ -93,16 +124,53 @@ export class IgClient {
   }
 
   /** The single allowed private reply to a comment (within 7 days of the comment). */
-  async sendPrivateReply(token: string, igUserId: string, commentId: string, text: string): Promise<{ messageId: string }> {
+  async sendPrivateReply(
+    token: string,
+    igUserId: string,
+    commentId: string,
+    text: string,
+    buttons?: TemplateButton[],
+    fallbackText?: string,
+  ): Promise<{ messageId: string }> {
+    if (buttons?.length) {
+      try {
+        const r = await this.call<{ message_id: string }>("POST", `/${igUserId}/messages`, token, {
+          recipient: { comment_id: commentId },
+          message: buildButtonTemplate(text, buttons),
+        });
+        return { messageId: r.message_id };
+      } catch (err) {
+        // If Meta rejects a button template on a private reply (e.g. non-follower restriction), fall back to plain text.
+        if (err instanceof IgApiError && (err.tokenInvalid || err.throttled || err.status === 0 || err.status >= 500)) {
+          throw err;
+        }
+      }
+    }
     const r = await this.call<{ message_id: string }>("POST", `/${igUserId}/messages`, token, {
       recipient: { comment_id: commentId },
-      message: { text: truncateUtf8(text, IG_DM_MAX_BYTES) },
+      message: { text: truncateUtf8(fallbackText ?? text, IG_DM_MAX_BYTES) },
     });
     return { messageId: r.message_id };
   }
 
   async replyToComment(token: string, commentId: string, text: string): Promise<{ id: string }> {
     return this.call<{ id: string }>("POST", `/${commentId}/replies`, token, { message: text.slice(0, 2200) });
+  }
+
+  /** Checks whether an Instagram-scoped user follows this business account (requires messaging interaction). */
+  async checkIsFollower(token: string, igScopedUserId: string): Promise<boolean | null> {
+    try {
+      const r = await this.call<{ is_user_follow_business?: boolean }>(
+        "GET",
+        `/${igScopedUserId}`,
+        token,
+        undefined,
+        { fields: "is_user_follow_business" },
+      );
+      return typeof r.is_user_follow_business === "boolean" ? r.is_user_follow_business : null;
+    } catch {
+      return null;
+    }
   }
 
   /** The connected professional account: its IG user id and @handle. */
